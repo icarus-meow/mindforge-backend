@@ -508,7 +508,7 @@ Return ONLY valid JSON matching this structure:
 
     api_url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY.strip()}"
+        f"gemini-3.5-flash-lite:generateContent?key={GEMINI_API_KEY.strip()}"
     )
     payload = {
         "contents": [
@@ -541,7 +541,7 @@ Return ONLY valid JSON matching this structure:
             content_parts = candidates[0].get("content", {}).get("parts", [])
             if not content_parts:
                 raise HTTPException(status_code=502, detail="Empty response parts from Gemini API.")
-            raw_text = content_parts[0].get("text", "").strip()
+            raw_text = "".join(str(p.get("text", "")) for p in content_parts if "text" in p).strip()
             clean_json_str = (
                 raw_text.removeprefix("```json")
                 .removeprefix("```")
