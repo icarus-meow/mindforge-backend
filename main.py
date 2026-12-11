@@ -1,9 +1,14 @@
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+import json
 import os
-from typing import Optional
+import time
+from typing import List, Optional, Union
+import urllib.error
+import urllib.request
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from jwt.exceptions import PyJWTError
@@ -18,10 +23,63 @@ load_dotenv()
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", "dev-only-change-me")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
-app = FastAPI(title="MindForge API", version="0.1.0")
+app = FastAPI(title="MindForge API", version="0.2.0")
 password_hash = PasswordHash.recommended()
 bearer_scheme = HTTPBearer(auto_error=False)
+
+user_ai_requests = defaultdict(list)
+
+
+def ensure_db_schema():
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS notes (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    title VARCHAR(255) NOT NULL,
+                    subject VARCHAR(120),
+                    content TEXT NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                    is_deleted BOOLEAN DEFAULT FALSE
+                );
+            """)
+            cur.execute("ALTER TABLE notes ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP;")
+            cur.execute("ALTER TABLE notes ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;")
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS quiz_attempts (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    subject VARCHAR(120) NOT NULL,
+                    topic VARCHAR(180) NOT NULL,
+                    score NUMERIC(5,2) NOT NULL,
+                    total_questions INTEGER NOT NULL,
+                    attempted_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS topic_mastery (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    subject VARCHAR(120) NOT NULL,
+                    topic VARCHAR(180) NOT NULL,
+                    mastery_score NUMERIC(5,4) NOT NULL DEFAULT 0.5,
+                    attempts_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+                    CONSTRAINT uq_user_subject_topic UNIQUE (user_id, subject, topic)
+                );
+            """)
+            conn.commit()
+
+
+@app.on_event("startup")
+def startup_event():
+    ensure_db_schema()
 
 
 class RegisterRequest(BaseModel):
@@ -44,6 +102,41 @@ class NoteCreateRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     subject: Optional[str] = Field(default=None, max_length=120)
     content: str = Field(min_length=1)
+
+
+class NoteUpdateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=255)
+    subject: Optional[str] = Field(default=None, max_length=120)
+    content: Optional[str] = Field(default=None)
+
+
+class QuizAttemptItem(BaseModel):
+    subject: str = Field(min_length=1, max_length=120)
+    topic: str = Field(min_length=1, max_length=180)
+    score: float = Field(ge=0.0)
+    total_questions: int = Field(ge=1)
+
+
+class QuizAttemptRequest(BaseModel):
+    attempts: List[QuizAttemptItem]
+
+
+class GenerateQuizRequest(BaseModel):
+    content: str = Field(min_length=1)
+    subject: str = Field(min_length=1, max_length=120)
+    num_questions: int = Field(default=5, ge=1, le=10)
+
+
+class QuestionDto(BaseModel):
+    question: str
+    options: List[str]
+    correct_index: int
+    explanation: str
+    topic: str
+
+
+class GenerateQuizResponse(BaseModel):
+    questions: List[QuestionDto]
 
 
 def create_access_token(user_id: int, email: str) -> str:
@@ -177,9 +270,9 @@ def create_note(note: NoteCreateRequest, current_user=Depends(get_current_user))
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO notes (user_id, title, subject, content)
-                VALUES (%s, %s, %s, %s)
-                RETURNING id, user_id, title, subject, content, created_at
+                INSERT INTO notes (user_id, title, subject, content, created_at, updated_at, is_deleted)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, FALSE)
+                RETURNING id, user_id, title, subject, content, created_at, updated_at, is_deleted
                 """,
                 (current_user["id"], note.title, note.subject, note.content),
             )
@@ -188,18 +281,300 @@ def create_note(note: NoteCreateRequest, current_user=Depends(get_current_user))
     return created_note
 
 
+@app.put("/notes/{note_id}")
+def update_note(note_id: int, note: NoteUpdateRequest, current_user=Depends(get_current_user)):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, title, subject, content FROM notes WHERE id = %s AND user_id = %s AND is_deleted = FALSE",
+                (note_id, current_user["id"]),
+            )
+            existing = cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found.")
+
+            new_title = note.title if note.title is not None else existing["title"]
+            new_subject = note.subject if note.subject is not None else existing["subject"]
+            new_content = note.content if note.content is not None else existing["content"]
+
+            cur.execute(
+                """
+                UPDATE notes
+                SET title = %s, subject = %s, content = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND user_id = %s
+                RETURNING id, user_id, title, subject, content, created_at, updated_at, is_deleted
+                """,
+                (new_title, new_subject, new_content, note_id, current_user["id"]),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+    return updated
+
+
+@app.delete("/notes/{note_id}")
+def delete_note(note_id: int, current_user=Depends(get_current_user)):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM notes WHERE id = %s AND user_id = %s",
+                (note_id, current_user["id"]),
+            )
+            existing = cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Note not found.")
+
+            cur.execute(
+                """
+                UPDATE notes
+                SET is_deleted = TRUE, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND user_id = %s
+                RETURNING id, user_id, is_deleted, updated_at
+                """,
+                (note_id, current_user["id"]),
+            )
+            deleted = cur.fetchone()
+        conn.commit()
+    return {"message": "Note soft-deleted successfully", "note": deleted}
+
+
 @app.get("/notes")
-def list_notes(current_user=Depends(get_current_user)):
+def list_notes(since: Optional[str] = Query(default=None), current_user=Depends(get_current_user)):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            if since:
+                try:
+                    since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
+                except ValueError:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Invalid ISO-8601 format for 'since' parameter.",
+                    )
+                cur.execute(
+                    """
+                    SELECT id, user_id, title, subject, content, created_at, updated_at, is_deleted
+                    FROM notes
+                    WHERE user_id = %s AND updated_at >= %s
+                    ORDER BY updated_at DESC
+                    """,
+                    (current_user["id"], since_dt),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, user_id, title, subject, content, created_at, updated_at, is_deleted
+                    FROM notes
+                    WHERE user_id = %s AND is_deleted = FALSE
+                    ORDER BY created_at DESC
+                    """,
+                    (current_user["id"],),
+                )
+            rows = cur.fetchall()
+    return {"notes": rows}
+
+
+@app.post("/quiz-attempts", status_code=status.HTTP_201_CREATED)
+def record_quiz_attempts(payload: Union[QuizAttemptItem, QuizAttemptRequest], current_user=Depends(get_current_user)):
+    if isinstance(payload, QuizAttemptItem):
+        attempts = [payload]
+    else:
+        attempts = payload.attempts
+
+    saved_count = 0
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            for att in attempts:
+                cur.execute(
+                    """
+                    INSERT INTO quiz_attempts (user_id, subject, topic, score, total_questions, attempted_at)
+                    VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    """,
+                    (current_user["id"], att.subject, att.topic, att.score, att.total_questions),
+                )
+                saved_count += 1
+
+                # Update topic_mastery
+                attempt_ratio = att.score / att.total_questions if att.total_questions > 0 else 0.0
+                cur.execute(
+                    """
+                    SELECT mastery_score, attempts_count FROM topic_mastery
+                    WHERE user_id = %s AND subject = %s AND topic = %s
+                    """,
+                    (current_user["id"], att.subject, att.topic),
+                )
+                existing_mastery = cur.fetchone()
+                if existing_mastery:
+                    old_score = float(existing_mastery["mastery_score"])
+                    old_count = int(existing_mastery["attempts_count"])
+                    new_count = old_count + 1
+                    new_score = ((old_score * old_count) + attempt_ratio) / new_count
+                    cur.execute(
+                        """
+                        UPDATE topic_mastery
+                        SET mastery_score = %s, attempts_count = %s, updated_at = CURRENT_TIMESTAMP
+                        WHERE user_id = %s AND subject = %s AND topic = %s
+                        """,
+                        (new_score, new_count, current_user["id"], att.subject, att.topic),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO topic_mastery (user_id, subject, topic, mastery_score, attempts_count, updated_at)
+                        VALUES (%s, %s, %s, %s, 1, CURRENT_TIMESTAMP)
+                        """,
+                        (current_user["id"], att.subject, att.topic, attempt_ratio),
+                    )
+        conn.commit()
+    return {"message": f"Recorded {saved_count} quiz attempt(s) successfully."}
+
+
+@app.get("/quiz-attempts")
+def list_quiz_attempts(current_user=Depends(get_current_user)):
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, user_id, title, subject, content, created_at
-                FROM notes
+                SELECT id, user_id, subject, topic, score, total_questions, attempted_at
+                FROM quiz_attempts
                 WHERE user_id = %s
-                ORDER BY created_at DESC
+                ORDER BY attempted_at DESC
                 """,
-                (current_user["id"],),      
+                (current_user["id"],),
             )
             rows = cur.fetchall()
-    return {"notes": rows}
+    return {"quiz_attempts": rows}
+
+
+@app.get("/mastery")
+def get_topic_mastery(current_user=Depends(get_current_user)):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, user_id, subject, topic, mastery_score, attempts_count, updated_at
+                FROM topic_mastery
+                WHERE user_id = %s
+                ORDER BY mastery_score ASC
+                """,
+                (current_user["id"],),
+            )
+            rows = cur.fetchall()
+    return {"topic_mastery": rows}
+
+
+@app.post("/ai/generate-quiz", response_model=GenerateQuizResponse)
+def generate_ai_quiz(data: GenerateQuizRequest, current_user=Depends(get_current_user)):
+    if not GEMINI_API_KEY or GEMINI_API_KEY.strip() == "":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Gemini API key not configured on server (GEMINI_API_KEY is missing).",
+        )
+
+    # Enforce rate limit: max 5 requests per minute per user
+    user_id = current_user["id"]
+    now = time.time()
+    timestamps = user_ai_requests[user_id]
+    recent = [t for t in timestamps if now - t < 60]
+    if len(recent) >= 5:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Rate limit exceeded. Maximum 5 AI quiz generations per minute.",
+        )
+    recent.append(now)
+    user_ai_requests[user_id] = recent
+
+    prompt = f"""
+You are an expert academic tutor and quiz generator.
+Subject: {data.subject}
+Number of questions: {data.num_questions}
+Study Content:
+{data.content}
+
+Task:
+Generate {data.num_questions} multiple-choice questions based on the study content.
+Focus on core concepts, comparisons, rules/applications, and practical scenarios—avoid shallow word-blank trivia.
+Return ONLY valid JSON matching this structure:
+{{
+  "questions": [
+    {{
+      "question": "Question text?",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
+      "correct_index": 0,
+      "explanation": "Concise explanation why the option is correct.",
+      "topic": "Topic Name"
+    }}
+  ]
+}}
+"""
+
+    api_url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY.strip()}"
+    )
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt}
+                ]
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json"
+        },
+    }
+
+    req_data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        api_url,
+        data=req_data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            resp_body = resp.read().decode("utf-8")
+            parsed_resp = json.loads(resp_body)
+            candidates = parsed_resp.get("candidates", [])
+            if not candidates:
+                raise HTTPException(status_code=502, detail="No response candidates returned from Gemini API.")
+            content_parts = candidates[0].get("content", {}).get("parts", [])
+            if not content_parts:
+                raise HTTPException(status_code=502, detail="Empty response parts from Gemini API.")
+            raw_text = content_parts[0].get("text", "").strip()
+            clean_json_str = (
+                raw_text.removeprefix("```json")
+                .removeprefix("```")
+                .removesuffix("```")
+                .strip()
+            )
+            quiz_data = json.loads(clean_json_str)
+            questions_list = quiz_data.get("questions", [])
+            validated_questions = []
+            for q in questions_list:
+                opts = q.get("options", ["A", "B", "C", "D"])
+                if not isinstance(opts, list) or len(opts) < 2:
+                    opts = ["Option A", "Option B", "Option C", "Option D"]
+                idx = int(q.get("correct_index", 0))
+                if idx < 0 or idx >= len(opts):
+                    idx = 0
+                validated_questions.append(
+                    QuestionDto(
+                        question=str(q.get("question", "Question")),
+                        options=[str(o) for o in opts[:4]],
+                        correct_index=idx,
+                        explanation=str(q.get("explanation", "")),
+                        topic=str(q.get("topic") or data.subject),
+                    )
+                )
+            return GenerateQuizResponse(questions=validated_questions)
+    except HTTPException:
+        raise
+    except urllib.error.HTTPError as e:
+        err_msg = e.read().decode("utf-8") if e.fp else str(e)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Gemini API error: {err_msg}")
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"AI quiz generation failed: {str(e)}",
+        )
