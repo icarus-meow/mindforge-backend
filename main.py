@@ -193,6 +193,23 @@ def get_current_user(
     return user
 
 
+def _extract_clean_gemini_error(raw_err: str) -> str:
+    try:
+        parsed = json.loads(raw_err)
+        if isinstance(parsed, dict):
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict) and err_obj.get("message"):
+                msg = str(err_obj["message"]).strip()
+                return " ".join(msg.split())[:200]
+    except Exception:
+        pass
+
+    cleaned = " ".join(raw_err.replace("\\n", " ").split()).strip()
+    if not cleaned:
+        return "AI service is temporarily busy. Please try again in a few seconds."
+    return cleaned[:200]
+
+
 @app.get("/health")
 def health_check():
     with get_connection() as conn:
@@ -469,18 +486,16 @@ def generate_ai_quiz(data: GenerateQuizRequest, current_user=Depends(get_current
             detail="Gemini API key not configured on server (GEMINI_API_KEY is missing).",
         )
 
-    # Enforce rate limit: max 5 requests per minute per user
+    # Enforce rate limit: max 5 successful AI quiz generations per minute per user
     user_id = current_user["id"]
     now = time.time()
-    timestamps = user_ai_requests[user_id]
-    recent = [t for t in timestamps if now - t < 60]
+    recent = [t for t in user_ai_requests[user_id] if now - t < 60]
+    user_ai_requests[user_id] = recent
     if len(recent) >= 5:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Rate limit exceeded. Maximum 5 AI quiz generations per minute.",
         )
-    recent.append(now)
-    user_ai_requests[user_id] = recent
 
     prompt = f"""
 You are an expert academic tutor and quiz generator.
@@ -531,50 +546,72 @@ Return ONLY valid JSON matching this structure:
         method="POST",
     )
 
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            resp_body = resp.read().decode("utf-8")
-            parsed_resp = json.loads(resp_body)
-            candidates = parsed_resp.get("candidates", [])
-            if not candidates:
-                raise HTTPException(status_code=502, detail="No response candidates returned from Gemini API.")
-            content_parts = candidates[0].get("content", {}).get("parts", [])
-            if not content_parts:
-                raise HTTPException(status_code=502, detail="Empty response parts from Gemini API.")
-            raw_text = "".join(str(p.get("text", "")) for p in content_parts if "text" in p).strip()
-            clean_json_str = (
-                raw_text.removeprefix("```json")
-                .removeprefix("```")
-                .removesuffix("```")
-                .strip()
-            )
-            quiz_data = json.loads(clean_json_str)
-            questions_list = quiz_data.get("questions", [])
-            validated_questions = []
-            for q in questions_list:
-                opts = q.get("options", ["A", "B", "C", "D"])
-                if not isinstance(opts, list) or len(opts) < 2:
-                    opts = ["Option A", "Option B", "Option C", "Option D"]
-                idx = int(q.get("correct_index", 0))
-                if idx < 0 or idx >= len(opts):
-                    idx = 0
-                validated_questions.append(
-                    QuestionDto(
-                        question=str(q.get("question", "Question")),
-                        options=[str(o) for o in opts[:4]],
-                        correct_index=idx,
-                        explanation=str(q.get("explanation", "")),
-                        topic=str(q.get("topic") or data.subject),
-                    )
+    retry_delays = [1.5, 3.0]
+    busy_message = "AI service is temporarily busy. Please try again in a few seconds."
+
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                resp_body = resp.read().decode("utf-8")
+                parsed_resp = json.loads(resp_body)
+                candidates = parsed_resp.get("candidates", [])
+                if not candidates:
+                    raise HTTPException(status_code=502, detail="No response candidates returned from Gemini API.")
+                content_parts = candidates[0].get("content", {}).get("parts", [])
+                if not content_parts:
+                    raise HTTPException(status_code=502, detail="Empty response parts from Gemini API.")
+                raw_text = "".join(str(p.get("text", "")) for p in content_parts if "text" in p).strip()
+                clean_json_str = (
+                    raw_text.removeprefix("```json")
+                    .removeprefix("```")
+                    .removesuffix("```")
+                    .strip()
                 )
-            return GenerateQuizResponse(questions=validated_questions)
-    except HTTPException:
-        raise
-    except urllib.error.HTTPError as e:
-        err_msg = e.read().decode("utf-8") if e.fp else str(e)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Gemini API error: {err_msg}")
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"AI quiz generation failed: {str(e)}",
-        )
+                quiz_data = json.loads(clean_json_str)
+                questions_list = quiz_data.get("questions", [])
+                validated_questions = []
+                for q in questions_list:
+                    opts = q.get("options", ["A", "B", "C", "D"])
+                    if not isinstance(opts, list) or len(opts) < 2:
+                        opts = ["Option A", "Option B", "Option C", "Option D"]
+                    idx = int(q.get("correct_index", 0))
+                    if idx < 0 or idx >= len(opts):
+                        idx = 0
+                    validated_questions.append(
+                        QuestionDto(
+                            question=str(q.get("question", "Question")),
+                            options=[str(o) for o in opts[:4]],
+                            correct_index=idx,
+                            explanation=str(q.get("explanation", "")),
+                            topic=str(q.get("topic") or data.subject),
+                        )
+                    )
+                recent.append(time.time())
+                user_ai_requests[user_id] = recent
+                return GenerateQuizResponse(questions=validated_questions)
+
+        except HTTPException:
+            raise
+        except urllib.error.HTTPError as e:
+            err_msg = e.read().decode("utf-8") if e.fp else str(e)
+            if e.code in (429, 503) and attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
+                continue
+            if e.code in (429, 503):
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=busy_message)
+            clean_detail = _extract_clean_gemini_error(err_msg)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"{busy_message} ({clean_detail})",
+            )
+        except TimeoutError:
+            if attempt < len(retry_delays):
+                time.sleep(retry_delays[attempt])
+                continue
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=busy_message)
+        except Exception as e:
+            clean_err = _extract_clean_gemini_error(str(e))
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"AI quiz generation failed: {clean_err}",
+            )
